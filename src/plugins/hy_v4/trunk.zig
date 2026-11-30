@@ -804,16 +804,20 @@ fn dflySlotState(m: *Model, f: *const abi.Forward) !*SlotState {
     return st;
 }
 
-fn stepHook(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
-    const mdl = dflyModelOf(m);
+/// A round's verify width: `accept_cap` drafts plus the committed `t1`, capped at five drafts. A zero budget
+/// (the request's last token) still verifies `t1` alone, so the round publishes one token instead of refusing.
+fn roundRows(accept_cap: u32) usize {
+    return @min(@as(usize, accept_cap), 5) + 1;
+}
+
+fn stepHook(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {    const mdl = dflyModelOf(m);
     const d = mdl.dfly orelse return Verdict.refuse(.unsupported, "hy_v4_flash: no DFly2 drafter loaded");
     const st = dflySlotState(mdl, f) catch return Verdict.refuse(.failed, "hy_v4_flash: no target state for the draft round");
     if (f.caches.len == 0 or f.cache_ops == null) return Verdict.refuse(.failed, "hy_v4_flash: the draft round has no target cache");
     const t1: u32 = if (f.tokens.len > 0) f.tokens.slice()[0] else return Verdict.refuse(.failed, "hy_v4_flash: a round needs t1");
     const anchor: u32 = if (f.positions.len > 0) f.positions.slice()[0] else return Verdict.refuse(.failed, "hy_v4_flash: a round needs a position");
-    const cap: usize = @min(@as(usize, f.accept_cap), 5);
-    if (cap == 0) return Verdict.refuse(.failed, "hy_v4_flash: no draft budget");
-    const B: usize = cap + 1;
+    const B: usize = roundRows(f.accept_cap);
+    const cap: usize = B - 1;
     const ids = gpa.alloc(i32, B) catch return Verdict.refuse(.failed, "hy_v4_flash: out of memory");
     defer gpa.free(ids);
     ids[0] = @intCast(t1);
@@ -823,11 +827,16 @@ fn stepHook(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const positions = gpa.alloc(u32, B) catch return Verdict.refuse(.failed, "hy_v4_flash: out of memory");
     defer gpa.free(positions);
     for (positions, 0..) |*p, i| p.* = anchor + @as(u32, @intCast(i));
-    const drafts = dflyDraft(mdl, d, .{ .ctx = ids_arr.ctx }, positions, .{ .ctx = st.hidden.ctx }, f.caches.slice()[0], f.cache_ops.?) catch |e| {
-        log.err("hy_v4 dfly: draft failed: {t}\n", .{e});
-        return Verdict.named(.failed, @errorName(e));
-    };
-    defer gpa.free(drafts);
+    // A zero budget (the request's last token) verifies `t1` alone: the round still publishes one token, so the engine
+    // falls back to serial instead of failing the tick.
+    var drafts: []u32 = &.{};
+    if (cap > 0) {
+        drafts = dflyDraft(mdl, d, .{ .ctx = ids_arr.ctx }, positions, .{ .ctx = st.hidden.ctx }, f.caches.slice()[0], f.cache_ops.?) catch |e| {
+            log.err("hy_v4 dfly: draft failed: {t}\n", .{e});
+            return Verdict.named(.failed, @errorName(e));
+        };
+    }
+    defer if (cap > 0) gpa.free(drafts);
 
     var verify_ids = gpa.alloc(u32, B) catch return Verdict.refuse(.failed, "hy_v4_flash: out of memory");
     defer gpa.free(verify_ids);
@@ -924,4 +933,15 @@ fn dflySettle(mdl: *Model, st: *SlotState, hidden_out: abi.Array, accepted: u32,
     st.active = true;
     _ = anchor;
     _ = tokens;
+}
+
+// ── tests ──
+
+const testing = std.testing;
+
+test "hy_v4 round: a zero accept budget still verifies t1 alone" {
+    try testing.expectEqual(@as(usize, 1), roundRows(0));
+    try testing.expectEqual(@as(usize, 2), roundRows(1));
+    try testing.expectEqual(@as(usize, 6), roundRows(5));
+    try testing.expectEqual(@as(usize, 6), roundRows(9)); // never wider than five drafts
 }
